@@ -160,6 +160,8 @@ struct optee_smc {
  * @global_ids:		FF-A shared memory global handle translation
  * @notif_wq:		workqueue for FF-A asynchronous notification
  * @notif_work:		work for FF-A asynchronous notification
+ * @sp_notif_work:	dispatch notifications from other secure partitions
+ * @sp_notif_registered: scheduler callback registered for this partition
  */
 struct optee_ffa {
 	struct ffa_device *ffa_dev;
@@ -169,6 +171,8 @@ struct optee_ffa {
 	struct rhashtable global_ids;
 	struct workqueue_struct *notif_wq;
 	struct work_struct notif_work;
+	struct delayed_work sp_notif_work;
+	bool sp_notif_registered;
 };
 
 struct optee;

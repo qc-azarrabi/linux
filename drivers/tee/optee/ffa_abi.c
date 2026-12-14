@@ -882,6 +882,95 @@ static bool optee_ffa_exchange_caps(struct ffa_device *ffa_dev,
 	return true;
 }
 
+static struct ffa_driver optee_ffa_driver;
+
+static int dispatch_sp_notif(struct optee *optee)
+{
+	struct optee_shm_arg_entry *entry;
+	struct optee_msg_arg *arg;
+	struct tee_shm *shm;
+	unsigned int offs;
+	int rc;
+
+	arg = optee_get_msg_arg(optee->ctx, 0, &entry, &shm, &offs);
+	if (IS_ERR(arg))
+		return PTR_ERR(arg);
+
+	arg->cmd = OPTEE_MSG_CMD_DISPATCH_FFA_NOTIF;
+	rc = optee->ops->do_call_with_arg(optee->ctx, shm, offs, false);
+	if (!rc) {
+		if (arg->ret == TEEC_ERROR_BUSY)
+			rc = -EBUSY;
+		else if (arg->ret == TEEC_ERROR_OUT_OF_MEMORY)
+			rc = -ENOMEM;
+		else if (arg->ret != TEEC_SUCCESS)
+			rc = -EIO;
+	}
+
+	optee_free_msg_arg(optee->ctx, entry, offs);
+	return rc;
+}
+
+static void sp_notif_work_fn(struct work_struct *work)
+{
+	struct optee_ffa *ffa = container_of(to_delayed_work(work),
+					     struct optee_ffa, sp_notif_work);
+	struct optee *optee = container_of(ffa, struct optee, ffa);
+	int rc = dispatch_sp_notif(optee);
+
+	/* A pending notification may not trigger another SRI. */
+	if (rc == -EBUSY || rc == -EAGAIN || rc == -ENOMEM)
+		schedule_delayed_work(&ffa->sp_notif_work, msecs_to_jiffies(10));
+	else if (rc)
+		dev_warn_ratelimited(&ffa->ffa_dev->dev,
+				     "SP dispatch failed: %d\n", rc);
+}
+
+static void sp_sched_recv_cb(u16 vcpu, bool is_per_vcpu, void *cb_data)
+{
+	struct ffa_device *ffa_dev = cb_data;
+	struct device *dev = &ffa_dev->dev;
+	struct optee *optee;
+
+	/* A callback copied before unregister may run after driver removal. */
+	device_lock(dev);
+	if (dev->driver == &optee_ffa_driver.driver) {
+		optee = ffa_dev_get_drvdata(ffa_dev);
+		/* OP-TEE uses the partition's global notification bitmap. */
+		if (optee && optee->ffa.sp_notif_registered)
+			schedule_delayed_work(&optee->ffa.sp_notif_work, 0);
+	}
+	device_unlock(dev);
+}
+
+static void optee_ffa_sp_notif_init(struct ffa_device *ffa_dev,
+				   struct optee *optee)
+{
+	const struct ffa_notifier_ops *ops = ffa_dev->ops->notifier_ops;
+	int rc;
+
+	INIT_DELAYED_WORK(&optee->ffa.sp_notif_work, sp_notif_work_fn);
+	rc = ops->sched_recv_cb_register(ffa_dev, sp_sched_recv_cb, ffa_dev);
+	if (rc) {
+		dev_warn(&ffa_dev->dev, "SP scheduling unavailable: %d\n", rc);
+		return;
+	}
+
+	optee->ffa.sp_notif_registered = true;
+}
+
+static void optee_ffa_sp_notif_uninit(struct optee *optee)
+{
+	struct ffa_device *ffa_dev = optee->ffa.ffa_dev;
+
+	if (!optee->ffa.sp_notif_registered)
+		return;
+
+	optee->ffa.sp_notif_registered = false;
+	ffa_dev->ops->notifier_ops->sched_recv_cb_unregister(ffa_dev);
+	disable_delayed_work_sync(&optee->ffa.sp_notif_work);
+}
+
 static void notif_work_fn(struct work_struct *work)
 {
 	struct optee_ffa *optee_ffa = container_of(work, struct optee_ffa,
@@ -984,6 +1073,7 @@ static void optee_ffa_remove(struct ffa_device *ffa_dev)
 	struct optee *optee = ffa_dev_get_drvdata(ffa_dev);
 	u32 bottom_half_id = optee->ffa.bottom_half_value;
 
+	optee_ffa_sp_notif_uninit(optee);
 	if (bottom_half_id != U32_MAX) {
 		ffa_dev->ops->notifier_ops->notify_relinquish(ffa_dev,
 							      bottom_half_id);
@@ -1155,6 +1245,8 @@ static int optee_ffa_probe(struct ffa_device *ffa_dev)
 	rc = optee_notif_init(optee, OPTEE_DEFAULT_MAX_NOTIF_VALUE);
 	if (rc)
 		goto err_close_ctx;
+	if (sec_caps & OPTEE_FFA_SEC_CAP_SP_NOTIF)
+		optee_ffa_sp_notif_init(ffa_dev, optee);
 	if (sec_caps & OPTEE_FFA_SEC_CAP_ASYNC_NOTIF) {
 		rc = optee_ffa_async_notif_init(ffa_dev, optee);
 		if (rc < 0)
@@ -1186,6 +1278,7 @@ static int optee_ffa_probe(struct ffa_device *ffa_dev)
 
 err_unregister_devices:
 	optee_unregister_devices();
+	optee_ffa_sp_notif_uninit(optee);
 	if (optee->ffa.bottom_half_value != U32_MAX)
 		notif_ops->notify_relinquish(ffa_dev,
 					     optee->ffa.bottom_half_value);
